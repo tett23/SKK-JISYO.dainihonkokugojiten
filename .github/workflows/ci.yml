@@ -11,7 +11,74 @@ permissions:
   contents: read
 
 jobs:
+  docs_change:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        shell: bash
+        run: |
+          result=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            check="$RUNNER_TEMP/docs-only.sh"
+            if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+               git show "$BASE_SHA:.github/scripts/docs-only.sh" > "$check"; then
+              result=$(bash "$check" "$GITHUB_EVENT_NAME" "$BASE_SHA" "$HEAD_SHA") || result=false
+            fi
+          else
+            result=$(bash .github/scripts/docs-only.sh "$GITHUB_EVENT_NAME" "$BASE_SHA" "$HEAD_SHA") || result=false
+          fi
+          [[ "$result" == true ]] || result=false
+          printf 'docs_only=%s\n' "$result" >> "$GITHUB_OUTPUT"
+      - name: Check changed documents
+        shell: bash
+        run: |
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            exit 0
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            BASE_SHA=$(git merge-base "$BASE_SHA" "$HEAD_SHA") || exit 0
+          fi
+          if git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null && git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+            git diff --check "$BASE_SHA" "$HEAD_SHA" -- docs ':(glob)README*' ':(glob)CONTRIBUTING*'
+          fi
+
+      - uses: denoland/setup-deno@v2
+        if: steps.classify.outputs.docs_only == 'true'
+      - name: Check documentation formatting
+        if: steps.classify.outputs.docs_only == 'true'
+        run: deno fmt --check
+
+  adr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: tett23/adr-guard@ab55769152ed0f8a3465ee3435a2df43ab9d067f # v0.13.1
+        with:
+          base: ${{ github.event.pull_request.base.sha || github.event.before }}
+          head: ${{ github.event.pull_request.head.sha || github.sha }}
+          allow-status: true
+          allow-links: true
+
   check:
+    needs: docs_change
+    if: needs.docs_change.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -28,4 +95,6 @@ jobs:
       - run: deno task test
 
   build:
+    needs: docs_change
+    if: needs.docs_change.outputs.docs_only != 'true'
     uses: ./.github/workflows/build.yml
